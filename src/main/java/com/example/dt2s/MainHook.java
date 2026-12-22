@@ -97,6 +97,9 @@ public class MainHook implements IXposedHookLoadPackage {
             private GestureDetector mGestureDetector;
             private PowerManager mPowerManager;
             private KeyguardManager mKeyguardManager;
+            private Display mDisplay;
+            private Method mGoToSleepMethod;
+            private boolean mGoToSleepHasArgs;
             private int mStatusBarHeight = -1;
             private long mLastEventTime = 0;
             private int mLastEventAction = -1;
@@ -124,6 +127,24 @@ public class MainHook implements IXposedHookLoadPackage {
                     Context context = view.getContext().getApplicationContext();
                     mPowerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
                     mKeyguardManager = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+                    DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+                    if (dm != null) mDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY);
+
+                    if (mPowerManager != null) {
+                        mGoToSleepMethod = XposedHelpers.findMethodExactIfExists(mPowerManager.getClass(), "goToSleep", long.class, int.class, int.class);
+                        if (mGoToSleepMethod != null) {
+                            mGoToSleepHasArgs = true;
+                        } else {
+                            mGoToSleepMethod = XposedHelpers.findMethodExactIfExists(mPowerManager.getClass(), "goToSleep", long.class);
+                            mGoToSleepHasArgs = false;
+                        }
+                    }
+
+                    // Pre-warm sleep executor on first touch (avoids first-tap thread spinup without boot ANR risk)
+                    sExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {}
+                    });
 
                     mGestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
                         @Override
@@ -144,7 +165,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
                             // Arm muzzle for transition window without cancelling intentional haptics
                             mMuzzleUntil = SystemClock.elapsedRealtime() + 1200;
-                            performSleep(context);
+                            performSleep();
                             return true;
                         }
                     }, new Handler(Looper.getMainLooper()));
@@ -154,36 +175,34 @@ public class MainHook implements IXposedHookLoadPackage {
                 mGestureDetector.onTouchEvent(event);
             }
 
-            private void performSleep(Context context) {
+            private void performSleep() {
                 // isInteractive gate provides a necessary natural delay for hardware sensor re-arming
                 if (mPowerManager != null && mPowerManager.isInteractive()) {
-
-                    DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
 
                     // Decouple from main UI thread to prevent Binder IPC blocking
                     // Uses pre-warmed Executor to eliminate 50-100ms OS thread-spinup latency under load
                     sExecutor.execute(new Runnable() {
                         @Override
                         public void run() {
+                            if (mGoToSleepMethod == null) return;
                             try {
                                 // Priority 4 (Power Button) to ensure display/sound sync
-                                XposedHelpers.callMethod(mPowerManager, "goToSleep", SystemClock.uptimeMillis(), 4, 0);
-                            } catch (Throwable t) {
-                                try { XposedHelpers.callMethod(mPowerManager, "goToSleep", SystemClock.uptimeMillis()); } catch (Throwable ignored) {}
-                            }
+                                if (mGoToSleepHasArgs) {
+                                    mGoToSleepMethod.invoke(mPowerManager, SystemClock.uptimeMillis(), 4, 0);
+                                } else {
+                                    mGoToSleepMethod.invoke(mPowerManager, SystemClock.uptimeMillis());
+                                }
+                            } catch (Throwable ignored) {}
                         }
                     });
 
                     // Synchronous polling latch: Dynamically freeze UI thread until screen reports OFF or DOZE.
                     // Max timeout: 1000ms (prevents ANR if hw state poll fails).
-                    Display display = dm.getDisplay(Display.DEFAULT_DISPLAY);
                     long start = SystemClock.uptimeMillis();
-                    while (SystemClock.uptimeMillis() - start < 1000) {
-                        if (display != null) {
-                            int state = display.getState();
-                            if (state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
-                                break;
-                            }
+                    while (mDisplay != null && SystemClock.uptimeMillis() - start < 1000) {
+                        int state = mDisplay.getState();
+                        if (state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
+                            break;
                         }
                         try { Thread.sleep(10); } catch (Exception ignored) {}
                     }
