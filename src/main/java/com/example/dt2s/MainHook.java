@@ -197,9 +197,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     });
 
                     // Synchronous polling latch: Dynamically freeze UI thread until screen reports OFF or DOZE.
-                    // Max timeout: 1000ms (prevents ANR if hw state poll fails).
+                    // Max timeout: 400ms (prevents Keyguard/Doze starvation if hw state poll stalls).
                     long start = SystemClock.uptimeMillis();
-                    while (mDisplay != null && SystemClock.uptimeMillis() - start < 1000) {
+                    while (mDisplay != null && SystemClock.uptimeMillis() - start < 400) {
                         int state = mDisplay.getState();
                         if (state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
                             break;
